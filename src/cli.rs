@@ -1011,6 +1011,115 @@ plan_type = "pro"
         assert!(!result.contains("alice"));
         assert!(result.contains("bob"));
     }
+
+    // ── write_local_claude_settings_at — Claude Code Desktop integration ────────
+
+    fn temp_settings_path(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "shunt-test-{}-{}",
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap()
+                .as_nanos()
+        ));
+        dir.join("settings.json")
+    }
+
+    fn read_base_url(path: &std::path::Path) -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        v.get("env")?.get("ANTHROPIC_BASE_URL")?.as_str().map(|s| s.to_string())
+    }
+
+    #[test]
+    fn test_local_claude_settings_creates_file_when_absent() {
+        let p = temp_settings_path("create");
+        assert!(!p.exists());
+        let wrote = write_local_claude_settings_at(&p, 8082).unwrap();
+        assert!(wrote, "should write when file is absent");
+        assert_eq!(read_base_url(&p).as_deref(), Some("http://127.0.0.1:8082"));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn test_local_claude_settings_preserves_existing_keys() {
+        let p = temp_settings_path("preserve");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let initial = r#"{"env":{"FOO":"bar"},"otherKey":42}"#;
+        std::fs::write(&p, initial).unwrap();
+
+        write_local_claude_settings_at(&p, 8082).unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["env"]["FOO"], "bar", "existing env keys should remain");
+        assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8082");
+        assert_eq!(v["otherKey"], 42, "top-level keys should remain");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn test_local_claude_settings_preserves_remote_url() {
+        let p = temp_settings_path("remote");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let initial = r#"{"env":{"ANTHROPIC_BASE_URL":"https://shunt.example.com","ANTHROPIC_API_KEY":"sk-abc"}}"#;
+        std::fs::write(&p, initial).unwrap();
+
+        let wrote = write_local_claude_settings_at(&p, 8082).unwrap();
+        assert!(!wrote, "should not overwrite a remote URL set by `shunt connect`");
+        assert_eq!(read_base_url(&p).as_deref(), Some("https://shunt.example.com"));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn test_local_claude_settings_updates_port_in_place() {
+        let p = temp_settings_path("port");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let initial = r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9999"}}"#;
+        std::fs::write(&p, initial).unwrap();
+
+        let wrote = write_local_claude_settings_at(&p, 8082).unwrap();
+        assert!(wrote, "should update when local URL has a different port");
+        assert_eq!(read_base_url(&p).as_deref(), Some("http://127.0.0.1:8082"));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn test_local_claude_settings_noop_when_already_correct() {
+        let p = temp_settings_path("noop");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let initial = r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8082"}}"#;
+        std::fs::write(&p, initial).unwrap();
+
+        let wrote = write_local_claude_settings_at(&p, 8082).unwrap();
+        assert!(!wrote, "should be a no-op when value is already correct");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn test_local_claude_settings_recovers_from_garbage_json() {
+        let p = temp_settings_path("garbage");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "{ not valid json").unwrap();
+
+        let wrote = write_local_claude_settings_at(&p, 8082).unwrap();
+        assert!(wrote);
+        assert_eq!(read_base_url(&p).as_deref(), Some("http://127.0.0.1:8082"));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn test_local_claude_settings_replaces_localhost_alias() {
+        let p = temp_settings_path("localhost");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let initial = r#"{"env":{"ANTHROPIC_BASE_URL":"http://localhost:8082"}}"#;
+        std::fs::write(&p, initial).unwrap();
+
+        let wrote = write_local_claude_settings_at(&p, 8082).unwrap();
+        assert!(wrote, "localhost alias should be normalized to 127.0.0.1");
+        assert_eq!(read_base_url(&p).as_deref(), Some("http://127.0.0.1:8082"));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,7 +1269,9 @@ async fn cmd_start(
     let ready = wait_for_health(&host, control_port, 8).await;
 
     // Auto-write ANTHROPIC_BASE_URL to shell profile (silent if already there)
+    // and to ~/.claude/settings.json so Claude Code Desktop picks it up too.
     auto_write_shell_export(port);
+    auto_write_claude_settings(port);
 
     let account_names: Vec<&str> = config.accounts.iter().map(|a| a.name.as_str()).collect();
     let status_line = if ready {
@@ -3739,6 +3850,68 @@ fn write_claude_settings(base_url: &str, api_key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write the local proxy URL into ~/.claude/settings.json so Claude Code Desktop
+/// picks it up. GUI apps don't inherit shell env vars, so a shell profile export
+/// alone isn't enough — the desktop app reads the `env` block from this file.
+///
+/// Preserves any existing remote URL (set by `shunt connect`) and only rewrites
+/// when the value is absent, already localhost, or pointing at a different port.
+/// Returns Ok(true) if the file changed.
+fn write_local_claude_settings(port: u16) -> Result<bool> {
+    let home = dirs::home_dir().context("Cannot find home directory")?;
+    write_local_claude_settings_at(&home.join(".claude").join("settings.json"), port)
+}
+
+fn write_local_claude_settings_at(settings_path: &std::path::Path, port: u16) -> Result<bool> {
+    let target = format!("http://127.0.0.1:{port}");
+
+    let mut root: serde_json::Value = if settings_path.exists() {
+        let text = std::fs::read_to_string(settings_path)?;
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Object(Default::default()))
+    } else {
+        serde_json::Value::Object(Default::default())
+    };
+
+    let obj = root.as_object_mut().context("settings.json root is not an object")?;
+    let env = obj.entry("env").or_insert(serde_json::Value::Object(Default::default()));
+    let env_obj = env.as_object_mut().context("settings.json 'env' is not an object")?;
+
+    if let Some(existing) = env_obj.get("ANTHROPIC_BASE_URL").and_then(|v| v.as_str()) {
+        if existing == target {
+            return Ok(false);
+        }
+        let is_local = existing.contains("127.0.0.1") || existing.contains("localhost");
+        if !is_local {
+            // Remote URL set by `shunt connect` takes precedence — leave it alone.
+            return Ok(false);
+        }
+    }
+
+    env_obj.insert("ANTHROPIC_BASE_URL".to_string(), serde_json::Value::String(target));
+
+    if let Some(parent) = settings_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(settings_path, serde_json::to_string_pretty(&root)?)?;
+    Ok(true)
+}
+
+/// Silent wrapper for `write_local_claude_settings` that prints a brief
+/// confirmation line when it actually modifies the file. Used by the
+/// non-interactive `shunt start` flow.
+fn auto_write_claude_settings(port: u16) {
+    if let Ok(true) = write_local_claude_settings(port) {
+        let home = dirs::home_dir().map(|h| h.join(".claude").join("settings.json"));
+        let path_str = home
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.claude/settings.json".to_string());
+        println!("  {} {} → {}  {}",
+            green(CHECK), cyan("ANTHROPIC_BASE_URL"),
+            dim(&path_str), dim("(for Claude Code desktop)"));
+    }
+}
+
 fn offer_shell_export() -> Result<()> {
     use std::io::{self, Write};
 
@@ -3746,6 +3919,11 @@ fn offer_shell_export() -> Result<()> {
     println!();
     println!("  To use with Claude Code, set:");
     println!("    {}", cyan(line));
+
+    // Write ~/.claude/settings.json automatically so Claude Code Desktop picks
+    // up the proxy (GUI apps don't inherit shell env vars). The shell profile
+    // is still offered separately for terminal sessions.
+    auto_write_claude_settings(8082);
 
     let profile = detect_shell_profile();
     let prompt = match &profile {
@@ -3814,6 +3992,18 @@ async fn cmd_uninstall() -> Result<()> {
         std::fs::read_to_string(p).ok()
     }).map(|s| s.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:")).unwrap_or(false);
 
+    // ~/.claude/settings.json — has a local ANTHROPIC_BASE_URL we wrote?
+    let claude_settings_path = dirs::home_dir().map(|h| h.join(".claude").join("settings.json"));
+    let claude_settings_has_local = claude_settings_path.as_ref()
+        .filter(|p| p.exists())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("env")
+            .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+            .and_then(|u| u.as_str())
+            .map(|s| s.contains("127.0.0.1") || s.contains("localhost")))
+        .unwrap_or(false);
+
     #[cfg(target_os = "macos")]
     let service_plist = {
         let p = service_plist_path();
@@ -3852,6 +4042,11 @@ async fn cmd_uninstall() -> Result<()> {
     }
     if let Some(ref p) = shell_profile {
         if profile_has_export {
+            println!("  {}  {} ANTHROPIC_BASE_URL from {}", red("✕"), dim("remove"), cyan(&p.display().to_string()));
+        }
+    }
+    if claude_settings_has_local {
+        if let Some(ref p) = claude_settings_path {
             println!("  {}  {} ANTHROPIC_BASE_URL from {}", red("✕"), dim("remove"), cyan(&p.display().to_string()));
         }
     }
@@ -3944,7 +4139,35 @@ async fn cmd_uninstall() -> Result<()> {
         }
     }
 
-    // 5. Binary — do this last so error messages can still print
+    // 5. ~/.claude/settings.json — strip local ANTHROPIC_BASE_URL we wrote for
+    //    Claude Code Desktop. Leave remote URLs (from `shunt connect`) alone;
+    //    `shunt disconnect` handles those.
+    if claude_settings_has_local {
+        if let Some(ref settings_path) = claude_settings_path {
+            if let Ok(text) = std::fs::read_to_string(settings_path) {
+                if let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let mut changed = false;
+                    if let Some(env_obj) = root.get_mut("env").and_then(|e| e.as_object_mut()) {
+                        if let Some(url) = env_obj.get("ANTHROPIC_BASE_URL").and_then(|v| v.as_str()) {
+                            if url.contains("127.0.0.1") || url.contains("localhost") {
+                                env_obj.remove("ANTHROPIC_BASE_URL");
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        if let Ok(serialized) = serde_json::to_string_pretty(&root) {
+                            std::fs::write(settings_path, serialized)?;
+                            println!("  {} Desktop config removed  {}", green(CHECK),
+                                dim(&settings_path.display().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Binary — do this last so error messages can still print
     if let Some(exe_path) = exe {
         // Spawn a tiny shell to delete the binary after this process exits
         let path_str = exe_path.display().to_string();
@@ -4148,8 +4371,9 @@ async fn cmd_service_install() -> Result<()> {
             .spawn();
     }
 
-    // 5. Write shell export silently
+    // 5. Write shell export and ~/.claude/settings.json silently
     auto_write_shell_export(port);
+    auto_write_claude_settings(port);
 
     // 6. Wait for proxy to be healthy
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
